@@ -214,26 +214,39 @@ def classify(comments: list, chunk: int = 20) -> list:
     out = list(pre)
     for k in range(0, len(todo), chunk):
         part = todo[k:k + chunk]
-        blocks = [f"[{i}] ({c['platform']}, user {c['user']}, under: \"{c['video']}\")\n{c['text']}"
-                  for i, c in enumerate(part)]
-        prompt = (f"{PERSONA}\n\nClassify each comment. classes:\n"
-                  f"  praise (compliment/agreement) | question (no factual core) | factual "
-                  f"(contains or asks about a factual/domain claim) | troll (insults/bait) | "
-                  f"ignore (warrants no reply: friend-tagging, bare emoji strings, self-promo, spam) "
-                  f"| other.\n"
-                  f"confidence 0-1: how safe an auto-reply without human review would be.\n"
-                  f'ONLY JSON: [{{"i":0,"class":"...","confidence":0.9,'
-                  f'"entities":["thing the comment refers to"]}}]\n\n'
-                  + "\n\n".join(blocks))
+        out += _classify_chunk(part)
+    return out
+
+
+def _classify_chunk(part: list, retries: int = 1) -> list:
+    for attempt in range(retries + 1):
         try:
-            for r in _slice_array(_llm(prompt, 180)):
-                c = dict(part[int(r["i"])])
-                c["class"] = r.get("class", "other")
-                c["confidence"] = float(r.get("confidence", 0) or 0)
-                c["entities"] = r.get("entities") or []
-                out.append(c)
+            return _classify_once(part)
         except Exception as e:
-            print(f"⚠️ classify chunk failed ({e}) — items skipped this run")
+            if attempt == retries:
+                print(f"⚠️ classify chunk failed after retry ({e}) — items stay UNSEEN for next run")
+    return []
+
+
+def _classify_once(part: list) -> list:
+    blocks = [f"[{i}] ({c['platform']}, user {c['user']}, under: \"{c['video']}\")\n{c['text']}"
+              for i, c in enumerate(part)]
+    prompt = (f"{PERSONA}\n\nClassify each comment. classes:\n"
+              f"  praise (compliment/agreement) | question (no factual core) | factual "
+              f"(contains or asks about a factual/domain claim) | troll (insults/bait) | "
+              f"ignore (warrants no reply: friend-tagging, bare emoji strings, self-promo, spam) "
+              f"| other.\n"
+              f"confidence 0-1: how safe an auto-reply without human review would be.\n"
+              f'ONLY JSON: [{{"i":0,"class":"...","confidence":0.9,'
+              f'"entities":["thing the comment refers to"]}}]\n\n'
+              + "\n\n".join(blocks))
+    out = []
+    for r in _slice_array(_llm(prompt, 180)):
+        c = dict(part[int(r["i"])])
+        c["class"] = r.get("class", "other")
+        c["confidence"] = float(r.get("confidence", 0) or 0)
+        c["entities"] = r.get("entities") or []
+        out.append(c)
     return out
 
 
@@ -514,8 +527,13 @@ def collect():
         elif c["disposition"] == "auto":
             c["disposition"] = "review"                  # publish failed → human decides
     write_queue(done)
+    queued_ids = {c["id"] for c in done}
+    lost = sum(1 for c in fresh if c["id"] not in queued_ids)
     for c in fresh:
-        s["seen"][c["id"]] = datetime.now().isoformat(timespec="seconds")
+        if c["id"] in queued_ids:              # fail-closed: dropped chunks stay UNSEEN
+            s["seen"][c["id"]] = datetime.now().isoformat(timespec="seconds")
+    if lost:
+        print(f"⚠️ {lost} comments not queued (chunk failures) — they stay unseen and retry next run")
     _save_state(s)
     from collections import Counter
     print("classes:", dict(Counter(c.get("class", "?") for c in done)))
