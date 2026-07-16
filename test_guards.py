@@ -17,6 +17,7 @@ os.environ.setdefault("AUTO_SEND", "1")           # so route() gates are actuall
 import comment_bot as cb
 
 cb.AUTO_SEND = True
+cb._env = lambda: {"META_PAGE_TOKEN": "test-token"}  # never touch the real ~/.config/meta/.env
 fails = 0
 
 
