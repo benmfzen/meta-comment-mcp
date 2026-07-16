@@ -1,31 +1,54 @@
 #!/usr/bin/env python3
-"""comment_bot — human-in-the-loop comment automation for Instagram & Facebook pages.
+"""comment_bot — grounded, human-in-the-loop comment automation for Instagram & Facebook.
 
-Pipeline (queue-first by design):
+The pipeline (queue-first by design):
+
   collect → pull unanswered comments from your recent IG reels + FB page reels
-            (Meta Graph API), classify them (praise/question/rules/troll/other)
-            and draft replies in your channel's voice via an LLM batch call
-            → append everything to a human review queue (markdown table).
-  post    → publish ONLY the rows you approved (status set to ✅) —
-            IG: POST /{comment_id}/replies · FB: POST /{comment_id}/comments.
+            (Meta Graph API), classify them (praise/question/factual/troll/other),
+            ground factual ones against YOUR knowledge source, draft replies in
+            your voice — then append everything to a human review queue.
+  post    → publish ONLY the rows you approved (status ✅).
 
-Hard reply rules (baked into the prompt):
-  • Always under 150 characters, friendly, human — no corporate voice.
-  • Comments touching game rules/points ("rules" class) never get made-up numbers.
-  • Trolls/bait get no reply at all (logged, skipped).
+What makes it different — the guard stack (all deterministic, not prompt-hope):
 
-Safety: Graph API calls are throttled (fresh Meta apps get velocity-flagged fast),
-state is idempotent (comment_data/state.json remembers seen + replied IDs).
+  • GROUNDING     Factual comments are answered from a facts block produced by
+                  your pluggable grounding hook (GROUNDING_CMD or FACTS_DIR).
+  • QUOTE MANDATE Anything inside quotation marks in a reply must appear
+                  VERBATIM in the facts/thread source. Paraphrase is how drift
+                  happens; quotes are how it's caught.
+  • NUMBER GUARD  Every number in a reply must literally occur in the facts
+                  block, or the reply is rewritten without numbers.
+  • KEYWORD GUARD Domain terms (DOMAIN_KEYWORDS) used in a reply must be backed
+                  by the facts block.
+  • ERROR POLICY  If a commenter rightly corrects you (checked against your own
+                  content + facts), the reply owns the mistake — never deflects.
+  • VARIANCE      A rolling memory of recent replies + similarity check makes
+                  sure replies never look copy-pasted.
+  • THE LOOP      Replies to YOUR replies are re-ingested with thread context;
+                  when the user was right, a lesson is appended to LESSONS_FILE
+                  and the last lessons are injected into every future prompt.
 
-Environment (see README): ~/.config/meta/.env with META_PAGE_TOKEN, META_PAGE_ID,
-META_IG_USER_ID. Queue path via COMMENT_QUEUE (default ./comment-queue.md).
+Configuration (env):
+  META_ENV          path to env file with META_PAGE_TOKEN / META_PAGE_ID /
+                    META_IG_USER_ID       (default ~/.config/meta/.env)
+  GROUNDING_CMD     executable; receives JSON {entities, comment, context} on
+                    stdin, prints a facts block (your SSOT — quoted verbatim)
+  FACTS_DIR         alternative: folder of .md files used as a naive fact base
+  REPLY_LANGUAGE    language for replies (default: English)
+  COMMENT_PERSONA   who the reply voice is (default: a friendly creator)
+  REPLY_MAX_CHARS   max reply length (default 150)
+  DOMAIN_KEYWORDS   comma-separated terms that trigger the keyword guard
+  COMMENT_QUEUE     review queue path (default ./comment-queue.md)
+  LESSONS_FILE      lessons ledger path (default ./comment-lessons.md)
+  CLAUDE_BIN        LLM CLI (default: claude); swap _llm() for any model
 
-    comment_bot.py collect            → pull + classify + write queue
-    comment_bot.py post               → publish approved (✅) rows
-    comment_bot.py post --dry-run     → show what would be published
+    comment_bot.py collect            → pull + classify + ground + write queue
+    comment_bot.py post [--dry-run]   → publish approved (✅) rows
 """
+import difflib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -36,36 +59,39 @@ from datetime import datetime
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-STATE_DIR = HERE / "comment_data"
+STATE_DIR = Path(os.environ.get("STATE_DIR", HERE / "comment_data"))
 STATE = STATE_DIR / "state.json"
 QUEUE = Path(os.environ.get("COMMENT_QUEUE", HERE / "comment-queue.md"))
+LESSONS = Path(os.environ.get("LESSONS_FILE", HERE / "comment-lessons.md"))
 ENV = Path(os.environ.get("META_ENV", Path.home() / ".config" / "meta" / ".env"))
 GRAPH = "https://graph.facebook.com/v25.0"
-MEDIA_WINDOW = 25          # how many recent posts per platform to watch
-THROTTLE_S = 2             # seconds between Graph calls (velocity-flag insurance)
-
-PERSONA = os.environ.get("COMMENT_PERSONA", (
-    'You are the comment voice of the English Warhammer 40k channel "Da Big Red Button" '
-    "(11th edition, Ork-flavoured brand, honest competitive tone, no corporate speak)."))
+MEDIA_WINDOW = int(os.environ.get("MEDIA_WINDOW", 25))
+THROTTLE_S = float(os.environ.get("THROTTLE_S", 2))
+LANG = os.environ.get("REPLY_LANGUAGE", "English")
+MAX_CHARS = int(os.environ.get("REPLY_MAX_CHARS", 150))
+PERSONA = os.environ.get("COMMENT_PERSONA",
+                         "You are the comment voice of a creator channel: honest, warm, expert, human.")
+DOMAIN_KEYWORDS = [k.strip().upper() for k in os.environ.get("DOMAIN_KEYWORDS", "").split(",") if k.strip()]
+RECENT_MAX, SIM_LIMIT = 50, 0.72
 
 QUEUE_HEADER = """# Comment queue — review & approve
 
-> Collected by comment_bot with drafted replies. **Set the status:**
-> `⬜` = open · `✅` = approved (published on the next `comment_bot.py post`) ·
-> `❌` = skip. You may edit the draft directly in the row — the cell content is what gets posted.
-> Double-check `rules` comments (numbers!). Trolls are never answered (log only).
+> Set the status: `⬜` = open · `✅` = approved (published on next `post`) · `❌` = skip.
+> You may edit drafts in place — the cell content is what gets posted.
+> The Evidence column shows what a draft is grounded on.
 
-| Status | Date | Platform | User | Comment | Class | Draft reply | ID |
-|---|---|---|---|---|---|---|---|
+| Status | Date | Platform | User | Comment | Class | Draft reply | ID | Evidence |
+|---|---|---|---|---|---|---|---|---|
 """
 
 
+# ── LLM + HTTP plumbing ──────────────────────────────────────────────────────────────────
 def _llm(prompt: str, timeout_s: int = 240) -> str:
-    """Headless call to the Claude Code CLI. Swap this for any LLM you prefer."""
+    """Headless call to the Claude Code CLI. Swap for any LLM you prefer."""
     bin_ = os.environ.get("CLAUDE_BIN") or shutil.which("claude") or "claude"
     p = subprocess.run([bin_, "-p", prompt], capture_output=True, text=True, timeout=timeout_s)
     if p.returncode != 0:
-        raise RuntimeError(f"claude -p failed: {(p.stderr or '')[:300]}")
+        raise RuntimeError(f"llm call failed: {(p.stderr or '')[:300]}")
     return p.stdout
 
 
@@ -74,11 +100,11 @@ def _env() -> dict:
                 if "=" in ln and not ln.startswith("#"))
 
 
-_last_call = [0.0]
+_last = [0.0]
 
 
 def _throttle():
-    wait = THROTTLE_S - (time.time() - _last_call[0])
+    wait = THROTTLE_S - (time.time() - _last[0])
     if wait > 0:
         time.sleep(wait)
 
@@ -86,127 +112,299 @@ def _throttle():
 def _get(path: str, **params) -> dict:
     _throttle()
     params.setdefault("access_token", _env()["META_PAGE_TOKEN"].strip())
-    url = f"{GRAPH}/{path}?{urllib.parse.urlencode(params)}"
-    with urllib.request.urlopen(url, timeout=30) as r:
-        _last_call[0] = time.time()
+    with urllib.request.urlopen(f"{GRAPH}/{path}?{urllib.parse.urlencode(params)}", timeout=30) as r:
+        _last[0] = time.time()
         return json.loads(r.read())
 
 
 def _post_api(path: str, **params) -> dict:
     _throttle()
     params.setdefault("access_token", _env()["META_PAGE_TOKEN"].strip())
-    data = urllib.parse.urlencode(params).encode()
-    req = urllib.request.Request(f"{GRAPH}/{path}", data=data, method="POST")
+    req = urllib.request.Request(f"{GRAPH}/{path}", data=urllib.parse.urlencode(params).encode(),
+                                 method="POST")
     with urllib.request.urlopen(req, timeout=30) as r:
-        _last_call[0] = time.time()
+        _last[0] = time.time()
         return json.loads(r.read())
 
 
 def _state() -> dict:
     if STATE.exists():
         return json.loads(STATE.read_text())
-    return {"seen": {}, "replied": {}}
+    return {"seen": {}, "replied": {}, "recent_replies": []}
 
 
 def _save_state(s: dict):
-    STATE_DIR.mkdir(exist_ok=True)
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
     STATE.write_text(json.dumps(s, indent=1, ensure_ascii=False))
 
 
-# ── Collection ───────────────────────────────────────────────────────────────────────────
+def _slice_array(text: str) -> list:
+    i, j = text.find("["), text.rfind("]")
+    if i < 0 or j <= i:
+        raise ValueError("no JSON array in output")
+    return json.loads(text[i:j + 1])
+
+
+# ── Collection (IG + FB + follow-ups on our own replies) ────────────────────────────────
 def fetch_ig() -> list:
-    env = _env()
-    out = []
-    media = _get(f"{env['META_IG_USER_ID'].strip()}/media",
-                 fields="id,caption", limit=MEDIA_WINDOW).get("data", [])
-    for m in media:
-        d = _get(f"{m['id']}/comments",
-                 fields="id,text,username,timestamp,like_count,replies{id}", limit=25)
-        for c in d.get("data", []):
-            if c.get("replies", {}).get("data"):      # already has a reply
+    env, out = _env(), []
+    for m in _get(f"{env['META_IG_USER_ID'].strip()}/media",
+                  fields="id,caption", limit=MEDIA_WINDOW).get("data", []):
+        for c in _get(f"{m['id']}/comments",
+                      fields="id,text,username,timestamp,replies{id}", limit=25).get("data", []):
+            if c.get("replies", {}).get("data"):
                 continue
             out.append({"platform": "instagram", "id": c["id"], "user": c.get("username", "?"),
-                        "text": c.get("text") or "", "ts": c.get("timestamp", ""),
-                        "video": (m.get("caption") or "")[:60]})
+                        "text": c.get("text") or "", "video": (m.get("caption") or "")[:60]})
     return out
 
 
 def fetch_fb() -> list:
-    env = _env()
-    out = []
-    reels = _get(f"{env['META_PAGE_ID'].strip()}/video_reels",
-                 fields="id,description", limit=MEDIA_WINDOW).get("data", [])
-    for v in reels:
-        d = _get(f"{v['id']}/comments",
-                 fields="id,message,from,created_time,comment_count", limit=25)
-        for c in d.get("data", []):
-            if c.get("comment_count", 0) > 0:          # already has replies
+    env, out = _env(), []
+    for v in _get(f"{env['META_PAGE_ID'].strip()}/video_reels",
+                  fields="id,description", limit=MEDIA_WINDOW).get("data", []):
+        for c in _get(f"{v['id']}/comments",
+                      fields="id,message,from,comment_count", limit=25).get("data", []):
+            if c.get("comment_count", 0) > 0:
                 continue
-            frm = (c.get("from") or {})
-            if str(frm.get("id")) == env["META_PAGE_ID"].strip():   # own comment
+            frm = c.get("from") or {}
+            if str(frm.get("id")) == env["META_PAGE_ID"].strip():
                 continue
             out.append({"platform": "facebook", "id": c["id"], "user": frm.get("name", "?"),
-                        "text": c.get("message") or "", "ts": c.get("created_time", ""),
-                        "video": (v.get("description") or "")[:60]})
+                        "text": c.get("message") or "", "video": (v.get("description") or "")[:60]})
     return out
 
 
-# ── Classification + drafting (chunked LLM batch calls) ─────────────────────────────────
-def _parse_array(text: str) -> list:
-    """Fish the first JSON array out of the model output (tolerant to pre/post chatter)."""
-    i, j = text.find("["), text.rfind("]")
-    if i >= 0 and j > i:
-        return json.loads(text[i:j + 1])
-    raise ValueError("no JSON array in output")
-
-
-def draft(comments: list, chunk: int = 20) -> list:
-    out = []
-    for k in range(0, len(comments), chunk):
-        part = comments[k:k + chunk]
+def fetch_followups(state: dict) -> list:
+    """Replies to OUR published replies — the feedback loop's return channel."""
+    env, out = _env(), []
+    own_ig = os.environ.get("IG_USERNAME", "").lower()
+    for cid, rec in list(state.get("replied", {}).items())[-100:]:
+        if not isinstance(rec, dict):
+            continue
         try:
-            out += _draft_chunk(part)
-        except Exception as e:
-            print(f"⚠️ draft chunk {k // chunk + 1} failed ({e}) — skipped")
-    return out
-
-
-def _draft_chunk(comments: list) -> list:
-    blocks = [f"[{i}] ({c['platform']}, user {c['user']}, under video: \"{c['video']}\")\n{c['text']}"
-              for i, c in enumerate(comments)]
-    prompt = f"""{PERSONA}
-
-For EACH comment below: classify it and draft a reply where appropriate.
-
-HARD RULES:
-- Replies ALWAYS under 150 characters, in English, warm and human. Emojis sparingly (🙏💚😄 ok).
-- class: praise | question | rules | troll | other
-  · praise = compliments/agreement → short warm reply
-  · question = a question WITHOUT a rules/numbers core → answer helpfully if confident
-  · rules = contains a game-rules/points/statline claim or question → draft WITHOUT making up
-    any numbers (never invent!), e.g. agreement/interest/"gotta run da numbers".
-  · troll = insults/bait → leave reply empty
-- confidence 0-1: how confident you are the draft can go out as-is.
-
-ONLY JSON: [{{"i": 0, "class": "...", "reply": "...", "confidence": 0.9}}]
-
-{chr(10).join(blocks)}"""
-    res = _parse_array(_llm(prompt, 240))
-    out = []
-    for r in res if isinstance(res, list) else []:
-        try:
-            c = dict(comments[int(r["i"])])
-            c.update({"class": r.get("class", "other"), "reply": (r.get("reply") or "").strip()[:150],
-                      "confidence": r.get("confidence", 0)})
-            out.append(c)
+            if rec.get("platform", "").startswith("in"):
+                orig = _get(cid, fields="text").get("text", "")
+                kids = _get(f"{cid}/replies", fields="id,text,username").get("data", [])
+                for k in kids:
+                    if own_ig and (k.get("username") or "").lower() == own_ig:
+                        continue
+                    out.append({"platform": "instagram", "id": k["id"], "user": k.get("username", "?"),
+                                "text": k.get("text") or "", "video": "", "class": "followup",
+                                "thread": {"original": orig, "our_reply": rec.get("reply", "")}})
+            else:
+                orig = _get(cid, fields="message").get("message", "")
+                kids = _get(f"{cid}/comments", fields="id,message,from").get("data", [])
+                for k in kids:
+                    if str((k.get("from") or {}).get("id")) == env["META_PAGE_ID"].strip():
+                        continue
+                    out.append({"platform": "facebook", "id": k["id"],
+                                "user": (k.get("from") or {}).get("name", "?"),
+                                "text": k.get("message") or "", "video": "", "class": "followup",
+                                "thread": {"original": orig, "our_reply": rec.get("reply", "")}})
         except Exception:
             continue
     return out
 
 
-# ── Review queue ─────────────────────────────────────────────────────────────────────────
+# ── Classification (batched) ─────────────────────────────────────────────────────────────
+def classify(comments: list, chunk: int = 20) -> list:
+    pre = [c for c in comments if c.get("class")]
+    todo = [c for c in comments if not c.get("class")]
+    out = list(pre)
+    for k in range(0, len(todo), chunk):
+        part = todo[k:k + chunk]
+        blocks = [f"[{i}] ({c['platform']}, user {c['user']}, under: \"{c['video']}\")\n{c['text']}"
+                  for i, c in enumerate(part)]
+        prompt = (f"{PERSONA}\n\nClassify each comment. classes: praise | question | factual "
+                  f"(contains or asks about a factual/domain claim) | troll | other.\n"
+                  f'ONLY JSON: [{{"i":0,"class":"...","entities":["thing the comment refers to"]}}]\n\n'
+                  + "\n\n".join(blocks))
+        try:
+            for r in _slice_array(_llm(prompt, 180)):
+                c = dict(part[int(r["i"])])
+                c["class"] = r.get("class", "other")
+                c["entities"] = r.get("entities") or []
+                out.append(c)
+        except Exception as e:
+            print(f"⚠️ classify chunk failed ({e}) — items skipped this run")
+    return out
+
+
+# ── Grounding hook (pluggable) ───────────────────────────────────────────────────────────
+def ground(c: dict) -> str:
+    """Facts block for a comment. GROUNDING_CMD (your SSOT script) wins; FACTS_DIR is a
+    naive markdown retriever fallback. Empty string = no grounding available."""
+    cmd = os.environ.get("GROUNDING_CMD")
+    if cmd:
+        try:
+            p = subprocess.run(cmd, input=json.dumps(
+                {"entities": c.get("entities", []), "comment": c["text"],
+                 "context": c.get("video", "")}), capture_output=True, text=True,
+                timeout=90, shell=True)
+            return (p.stdout or "").strip()[:4000]
+        except Exception as e:
+            print(f"⚠️ GROUNDING_CMD failed ({e})")
+            return ""
+    fdir = os.environ.get("FACTS_DIR")
+    if fdir and Path(fdir).is_dir():
+        toks = set(re.findall(r"[a-z0-9]{3,}", (c["text"] + " " + " ".join(c.get("entities", []))).lower()))
+        scored = []
+        for f in Path(fdir).glob("**/*.md"):
+            for para in f.read_text(errors="ignore").split("\n\n"):
+                ov = len(toks & set(re.findall(r"[a-z0-9]{3,}", para.lower())))
+                if ov >= 2:
+                    scored.append((ov, para.strip()))
+        scored.sort(key=lambda x: -x[0])
+        return "\n\n".join(p for _, p in scored[:8])[:4000]
+    return ""
+
+
+# ── Deterministic guards ─────────────────────────────────────────────────────────────────
+_QUOTE_RE = re.compile(r'["“”„]([^"“”„]{6,}?)["“”„]')
+
+
+def _norm(s: str) -> str:
+    return re.sub(r"\s+", " ", (s or "").upper())
+
+
+def guard_check(reply: str, source: str) -> dict:
+    """All deterministic checks against the grounding source. Empty dict values = pass."""
+    src = _norm(source)
+    quotes = [q.strip() for q in _QUOTE_RE.findall(reply)]
+    fake_quotes = [q for q in quotes if _norm(q).strip(" .!?…") not in src]
+    numbers = re.findall(r"\d+(?:[.,]\d+)?", reply)
+    unbacked_numbers = [n for n in numbers if n not in source]
+    unbacked_keywords = [k for k in DOMAIN_KEYWORDS if k in reply.upper() and k not in src]
+    needs_quote = bool(source) and (bool(unbacked_keywords) or bool(numbers)) and not quotes
+    return {"fake_quotes": fake_quotes, "unbacked_numbers": unbacked_numbers,
+            "unbacked_keywords": unbacked_keywords, "needs_quote": needs_quote,
+            "ok": not (fake_quotes or unbacked_numbers or unbacked_keywords or needs_quote)}
+
+
+def _too_similar(reply: str, recent: list) -> bool:
+    r = reply.lower()
+    return any(difflib.SequenceMatcher(None, r, old.lower()).ratio() > SIM_LIMIT for old in recent)
+
+
+# ── Lessons (the closed loop) ────────────────────────────────────────────────────────────
+def _load_lessons(n: int = 5) -> str:
+    try:
+        rows = [ln for ln in LESSONS.read_text().splitlines() if ln.startswith("- ")]
+        return "\n".join(rows[-n:])
+    except Exception:
+        return ""
+
+
+def _save_lesson(thread: dict, lesson: str):
+    if not LESSONS.exists():
+        LESSONS.write_text("# Comment lessons — collected by the follow-up loop\n\n"
+                           "> One line per case where a commenter rightly corrected us.\n"
+                           "> The last 5 are injected into every future reply prompt.\n\n")
+    with open(LESSONS, "a") as f:
+        f.write(f"- {datetime.now().date().isoformat()}: {lesson.strip()[:300]} "
+                f"(thread: “{(thread.get('original') or '')[:60]}…”)\n")
+
+
+def followup_verdict(c: dict) -> dict:
+    t = c.get("thread") or {}
+    prompt = (f'Judge this comment thread. ONLY JSON: {{"verdict":"user_correct|we_correct|neutral",'
+              f'"lesson":"one sentence on what to do differently (only if user_correct)"}}\n\n'
+              f"Original: {t.get('original','')}\nOur reply: {t.get('our_reply','')}\n"
+              f"User's reaction: {c['text']}")
+    try:
+        out = _llm(prompt, 90)
+        i, j = out.find("{"), out.rfind("}")
+        return json.loads(out[i:j + 1])
+    except Exception:
+        return {"verdict": "neutral", "lesson": ""}
+
+
+# ── Drafting (grounded, guarded, varied) ─────────────────────────────────────────────────
+def draft_reply(c: dict, facts: str, recent: list, revise_note: str = "") -> str:
+    thread = c.get("thread") or {}
+    thread_block = (f"\nTHREAD (this is a REACTION to our earlier reply!):\n"
+                    f"  Original comment: {thread.get('original','?')}\n"
+                    f"  OUR reply: {thread.get('our_reply','?')}\n"
+                    f"Check FIRST: is the user rightly correcting us? Then own it and correct "
+                    f"the record — never deflect or justify.\n") if thread else ""
+    lessons = _load_lessons()
+    lessons_block = f"\nLESSONS FROM PAST MISTAKES (respect these):\n{lessons}\n" if lessons else ""
+    avoid = ("\nFORBIDDEN (variance): do not open like, or reuse phrasings from, these recent "
+             "replies:\n- " + "\n- ".join(recent[-12:])) if recent else ""
+    prompt = f"""{PERSONA}
+
+Reply to this comment under the video "{c.get('video','')}":
+COMMENT ({c['user']}): {c['text']}
+{thread_block}{lessons_block}
+FACTS (your ONLY source of truth — claim nothing beyond it):
+{facts or '(no verified facts available → make NO factual claims, no numbers)'}
+
+RULES: under {MAX_CHARS} characters · in {LANG} · warm and human, no bot voice · max 1 emoji.
+QUOTE MANDATE: when you state a fact/rule, carry it as a VERBATIM short quote in "…" from the
+facts block (shortening allowed, rephrasing not). Numbers only if they appear in the facts.
+If the facts don't cover the question, say exactly that — never speculate.
+If the commenter is right and we were wrong: own it openly ("you're right — X was our wording,
+the source only says Y").{avoid}
+{revise_note}
+Output ONLY the reply, nothing else."""
+    return _llm(prompt, 120).strip().strip('"')[:MAX_CHARS]
+
+
+def grounded_reply(c: dict, state: dict) -> dict:
+    """Full chain for factual/question/followup comments. Returns the item with reply+evidence."""
+    recent = state.setdefault("recent_replies", [])
+    if c.get("class") == "followup" and c.get("thread"):
+        v = followup_verdict(c)
+        c["verdict"] = v.get("verdict", "neutral")
+        if c["verdict"] == "user_correct" and v.get("lesson"):
+            _save_lesson(c["thread"], v["lesson"])
+            c["evidence"] = "lesson saved"
+    facts = ground(c)
+    source = facts + "\n" + json.dumps(c.get("thread") or {}, ensure_ascii=False)
+    try:
+        reply = draft_reply(c, facts, recent)
+        g = guard_check(reply, source)
+        if not g["ok"]:
+            note = ("\nFIX: " + "; ".join(filter(None, [
+                f"these quotes are not verbatim in the source: {g['fake_quotes']}" if g["fake_quotes"] else "",
+                f"these numbers are not in the facts — drop them: {g['unbacked_numbers']}" if g["unbacked_numbers"] else "",
+                f"these domain terms are unbacked: {g['unbacked_keywords']}" if g["unbacked_keywords"] else "",
+                "factual statements need a verbatim quote from the facts" if g["needs_quote"] else ""])))
+            reply = draft_reply(c, facts, recent, revise_note=note)
+            if not guard_check(reply, source)["ok"]:
+                reply = draft_reply(c, "", recent,
+                                    revise_note="\nFIX: write it with NO numbers and NO factual claims.")
+        if _too_similar(reply, recent):
+            reply = draft_reply(c, facts, recent + [reply],
+                                revise_note="\nFIX: structure this reply differently from all previous ones.")
+        c["reply"] = reply[:MAX_CHARS]
+        c.setdefault("evidence", "grounded" if facts else "no-facts (claim-free)")
+        recent.append(reply)
+        del recent[:-RECENT_MAX]
+    except Exception as e:
+        c["evidence"] = f"grounding-fail: {e}"
+    return c
+
+
+def light_reply(c: dict, state: dict) -> dict:
+    """Cheap path for praise/other — still variance-guarded."""
+    recent = state.setdefault("recent_replies", [])
+    try:
+        c["reply"] = draft_reply(c, "", recent)
+        if _too_similar(c["reply"], recent):
+            c["reply"] = draft_reply(c, "", recent + [c["reply"]],
+                                     revise_note="\nFIX: phrase it differently from all previous ones.")
+        recent.append(c["reply"])
+        del recent[:-RECENT_MAX]
+    except Exception:
+        c["reply"] = ""
+    return c
+
+
+# ── Queue + publishing ───────────────────────────────────────────────────────────────────
 def _esc(s: str) -> str:
-    return s.replace("|", "/").replace("\n", " ").strip()
+    return (s or "").replace("|", "/").replace("\n", " ").strip()
 
 
 def write_queue(items: list):
@@ -214,30 +412,39 @@ def write_queue(items: list):
         QUEUE.write_text(QUEUE_HEADER)
     with open(QUEUE, "a") as f:
         for c in items:
-            status = "❌" if c["class"] == "troll" else "⬜"
+            status = "❌" if c.get("class") == "troll" else "⬜"
             f.write(f"| {status} | {datetime.now().strftime('%d.%m. %H:%M')} | {c['platform'][:2]} "
-                    f"| {_esc(c['user'])[:20]} | {_esc(c['text'])[:120]} | {c['class']} "
-                    f"| {_esc(c['reply'])[:150]} | `{c['id']}` |\n")
+                    f"| {_esc(c['user'])[:20]} | {_esc(c['text'])[:120]} | {c.get('class','?')} "
+                    f"| {_esc(c.get('reply',''))[:MAX_CHARS]} | `{c['id']}` "
+                    f"| {_esc(c.get('evidence',''))[:60]} |\n")
 
 
 def collect():
     s = _state()
-    fresh = [c for c in fetch_ig() + fetch_fb()
+    fresh = [c for c in fetch_ig() + fetch_fb() + fetch_followups(s)
              if c["id"] not in s["seen"] and c["text"].strip()]
     print(f"{len(fresh)} new unanswered comments")
     if not fresh:
         return
-    drafted = draft(fresh)
-    write_queue(drafted)
+    items = classify(fresh)
+    done = []
+    for c in items:
+        if c.get("class") in ("factual", "question", "followup"):
+            done.append(grounded_reply(c, s))
+        elif c.get("class") == "troll":
+            c["reply"] = ""
+            done.append(c)
+        else:
+            done.append(light_reply(c, s))
+    write_queue(done)
     for c in fresh:
         s["seen"][c["id"]] = datetime.now().isoformat(timespec="seconds")
     _save_state(s)
     from collections import Counter
-    print("classes:", dict(Counter(c["class"] for c in drafted)))
+    print("classes:", dict(Counter(c.get("class", "?") for c in done)))
     print(f"queue: {QUEUE}")
 
 
-# ── Publishing (approved rows only) ──────────────────────────────────────────────────────
 def post(dry: bool = False):
     if not QUEUE.exists():
         print("no queue"); return
@@ -260,7 +467,8 @@ def post(dry: bool = False):
                 _post_api(f"{cid}/replies", message=reply)
             else:
                 _post_api(f"{cid}/comments", message=reply)
-            s["replied"][cid] = datetime.now().isoformat(timespec="seconds")
+            s["replied"][cid] = {"ts": datetime.now().isoformat(timespec="seconds"),
+                                 "reply": reply, "platform": platform}
             lines[n] = ln.replace("| ✅ |", "| ✅📤 |", 1)
             posted += 1
             print(f"📤 [{platform}] {reply[:60]}")

@@ -39,6 +39,12 @@ TOOLS = [
     {"name": "queue_status",
      "description": "State of the review queue: open (⬜), approved (✅), published (📤), skipped (❌).",
      "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False}},
+    {"name": "post_approved",
+     "description": "Publish exactly the queue rows a human has set to ✅ (human-in-the-loop stays "
+                    "intact). Use dry_run first to preview.",
+     "inputSchema": {"type": "object", "properties": {
+         "dry_run": {"type": "boolean", "description": "preview only (default true)"}},
+         "additionalProperties": False}},
 ]
 
 
@@ -60,19 +66,39 @@ def t_collect(args: dict):
     write = args.get("write_queue", True)
     s = comment_bot._state()
     fresh = [c for c in comment_bot.fetch_ig() + comment_bot.fetch_fb()
+             + comment_bot.fetch_followups(s)
              if c["id"] not in s["seen"] and c["text"].strip()]
     if not fresh:
         return {"new": 0, "items": []}
-    drafted = comment_bot.draft(fresh)
+    items = comment_bot.classify(fresh)
+    done = []
+    for c in items:                                   # same guarded chain as the CLI
+        if c.get("class") in ("factual", "question", "followup"):
+            done.append(comment_bot.grounded_reply(c, s))
+        elif c.get("class") == "troll":
+            c["reply"] = ""
+            done.append(c)
+        else:
+            done.append(comment_bot.light_reply(c, s))
     if write:
-        comment_bot.write_queue(drafted)
+        comment_bot.write_queue(done)
         from datetime import datetime
         for c in fresh:
             s["seen"][c["id"]] = datetime.now().isoformat(timespec="seconds")
         comment_bot._save_state(s)
     from collections import Counter
-    return {"new": len(fresh), "classes": dict(Counter(c["class"] for c in drafted)),
-            "queue_written": write, "items": drafted}
+    return {"new": len(fresh), "classes": dict(Counter(c.get("class", "?") for c in done)),
+            "queue_written": write, "items": done}
+
+
+def t_post(args: dict):
+    import contextlib
+    import io
+    dry = args.get("dry_run", True)
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        comment_bot.post(dry=dry)
+    return {"dry_run": dry, "log": buf.getvalue()}
 
 
 def t_status(args: dict):
@@ -85,7 +111,8 @@ def t_status(args: dict):
             "path": str(q)}
 
 
-HANDLERS = {"fetch_comments": t_fetch, "collect_and_classify": t_collect, "queue_status": t_status}
+HANDLERS = {"fetch_comments": t_fetch, "collect_and_classify": t_collect,
+            "queue_status": t_status, "post_approved": t_post}
 
 
 def reply(id_, result=None, error=None):
