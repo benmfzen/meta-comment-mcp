@@ -278,7 +278,7 @@ def _classify_once(part: list) -> list:
               for i, c in enumerate(part)]
     prompt = (f"{PERSONA}\n\nClassify each comment. classes:\n"
               f"  praise (compliment/agreement) | question (no factual core) | factual "
-              f"(contains or asks about a factual/domain claim) | troll (insults/bait) | "
+              f"(contains or asks about a factual/domain claim, INCLUDING unit/meta assessments like 'X is bad / needs rework / underrated') | troll (insults/bait) | "
               f"ignore (warrants no reply: friend-tagging, bare emoji strings, self-promo, spam) "
               f"| other.\n"
               f"confidence 0-1: how safe an auto-reply without human review would be.\n"
@@ -434,6 +434,9 @@ FACTS (your ONLY source of truth — claim nothing beyond it):
 {facts or '(no verified facts available → make NO factual claims, no numbers)'}
 
 RULES: under {MAX_CHARS} characters · in {LANG} · warm and human, no bot voice · max 1 emoji.
+CORE-POINT RULE (hard): answer the comment's MAIN point, never just a side remark.
+Side notes may be touched additionally, never instead.
+
 AUTHORITY (hard): you speak from real experience with this domain. Judge ideas from
 knowledge ("that combo does real work"), NEVER like a novice discovering them: no
 "might have to try that", "I'll have to test", "never thought of that". Honest openness
@@ -551,7 +554,7 @@ def write_queue(items: list):
         for c in items:
             status = {"ignore": "❌", "auto": "✅🤖"}.get(c.get("disposition"), "⬜")
             f.write(f"| {status} | {datetime.now().strftime('%d.%m. %H:%M')} | {c['platform'][:2]} "
-                    f"| {_esc(c['user'])[:20]} | {_esc(c['text'])[:120]} | {c.get('class','?')} "
+                    f"| {_esc(c['user'])[:20]} | {_esc(c['text'])[:200]} | {c.get('class','?')} "
                     f"| {_esc(c.get('reply',''))[:MAX_CHARS]} | `{c['id']}` "
                     f"| {_esc(c.get('evidence',''))[:60]} |\n")
 
