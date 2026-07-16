@@ -81,8 +81,8 @@ QUEUE_HEADER = """# Comment queue — review & approve
 > You may edit drafts in place — the cell content is what gets posted.
 > The Evidence column shows what a draft is grounded on.
 
-| Status | Date | Platform | User | Comment | Class | Draft reply | ID | Evidence |
-|---|---|---|---|---|---|---|---|---|
+| Status | Date | Platform | User | Comment | Class | Draft reply | ID | Evidence | Video |
+|---|---|---|---|---|---|---|---|---|---|
 """
 
 
@@ -556,7 +556,7 @@ def write_queue(items: list):
             f.write(f"| {status} | {datetime.now().strftime('%d.%m. %H:%M')} | {c['platform'][:2]} "
                     f"| {_esc(c['user'])[:20]} | {_esc(c['text'])[:200]} | {c.get('class','?')} "
                     f"| {_esc(c.get('reply',''))[:MAX_CHARS]} | `{c['id']}` "
-                    f"| {_esc(c.get('evidence',''))[:60]} |\n")
+                    f"| {_esc(c.get('evidence',''))[:60]} | {_esc(c.get('video',''))[:50]} |\n")
 
 
 def _publish(c: dict, s: dict) -> bool:
