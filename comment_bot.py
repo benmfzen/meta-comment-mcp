@@ -216,14 +216,20 @@ def classify(comments: list, chunk: int = 20) -> list:
         part = todo[k:k + chunk]
         blocks = [f"[{i}] ({c['platform']}, user {c['user']}, under: \"{c['video']}\")\n{c['text']}"
                   for i, c in enumerate(part)]
-        prompt = (f"{PERSONA}\n\nClassify each comment. classes: praise | question | factual "
-                  f"(contains or asks about a factual/domain claim) | troll | other.\n"
-                  f'ONLY JSON: [{{"i":0,"class":"...","entities":["thing the comment refers to"]}}]\n\n'
+        prompt = (f"{PERSONA}\n\nClassify each comment. classes:\n"
+                  f"  praise (compliment/agreement) | question (no factual core) | factual "
+                  f"(contains or asks about a factual/domain claim) | troll (insults/bait) | "
+                  f"ignore (warrants no reply: friend-tagging, bare emoji strings, self-promo, spam) "
+                  f"| other.\n"
+                  f"confidence 0-1: how safe an auto-reply without human review would be.\n"
+                  f'ONLY JSON: [{{"i":0,"class":"...","confidence":0.9,'
+                  f'"entities":["thing the comment refers to"]}}]\n\n'
                   + "\n\n".join(blocks))
         try:
             for r in _slice_array(_llm(prompt, 180)):
                 c = dict(part[int(r["i"])])
                 c["class"] = r.get("class", "other")
+                c["confidence"] = float(r.get("confidence", 0) or 0)
                 c["entities"] = r.get("entities") or []
                 out.append(c)
         except Exception as e:
@@ -277,9 +283,21 @@ def guard_check(reply: str, source: str) -> dict:
     unbacked_numbers = [n for n in numbers if n not in source]
     unbacked_keywords = [k for k in DOMAIN_KEYWORDS if k in reply.upper() and k not in src]
     needs_quote = bool(source) and (bool(unbacked_keywords) or bool(numbers)) and not quotes
+    style = []
+    if "—" in reply or "–" in reply:
+        style.append("em/en dash (use commas or periods)")
+    if re.search(r"\b(we|us|our|ours)\b", _QUOTE_RE.sub("", reply), re.I):
+        style.append('first person plural (say "I/me", one person runs this channel)')
     return {"fake_quotes": fake_quotes, "unbacked_numbers": unbacked_numbers,
             "unbacked_keywords": unbacked_keywords, "needs_quote": needs_quote,
-            "ok": not (fake_quotes or unbacked_numbers or unbacked_keywords or needs_quote)}
+            "style": style,
+            "ok": not (fake_quotes or unbacked_numbers or unbacked_keywords
+                       or needs_quote or style)}
+
+
+def style_sanitize(reply: str) -> str:
+    """Last-resort mechanical fixes (dashes only — pronouns need a rewrite, not a patch)."""
+    return re.sub(r"\s*[—–]\s*", ", ", reply).replace(" ,", ",").strip()
 
 
 def _too_similar(reply: str, recent: list) -> bool:
@@ -341,6 +359,14 @@ FACTS (your ONLY source of truth — claim nothing beyond it):
 {facts or '(no verified facts available → make NO factual claims, no numbers)'}
 
 RULES: under {MAX_CHARS} characters · in {LANG} · warm and human, no bot voice · max 1 emoji.
+STYLE (humanizer rules, hard):
+- First person singular only: I / me / my. NEVER "we/us/our" (one person runs this channel:
+  "you got me", not "you got us").
+- NO em or en dashes (— –). Use commas or periods instead.
+- No AI tells: no "it's not X, it's Y" reversals, no rule-of-three lists, no "Great question!"
+  openers, no "delve/dive into/vibrant/game-changer", no mirrored sentence lengths.
+- Use contractions, uneven rhythm, ONE clear statement. Sounds like a fan typing on their
+  phone, not a support desk.
 QUOTE MANDATE: when you state a fact/rule, carry it as a VERBATIM short quote in "…" from the
 facts block (shortening allowed, rephrasing not). Numbers only if they appear in the facts.
 If the facts don't cover the question, say exactly that — never speculate.
@@ -368,17 +394,19 @@ def grounded_reply(c: dict, state: dict) -> dict:
         if not g["ok"]:
             note = ("\nFIX: " + "; ".join(filter(None, [
                 f"these quotes are not verbatim in the source: {g['fake_quotes']}" if g["fake_quotes"] else "",
-                f"these numbers are not in the facts — drop them: {g['unbacked_numbers']}" if g["unbacked_numbers"] else "",
+                f"these numbers are not in the facts, drop them: {g['unbacked_numbers']}" if g["unbacked_numbers"] else "",
                 f"these domain terms are unbacked: {g['unbacked_keywords']}" if g["unbacked_keywords"] else "",
-                "factual statements need a verbatim quote from the facts" if g["needs_quote"] else ""])))
+                "factual statements need a verbatim quote from the facts" if g["needs_quote"] else "",
+                f"style violations: {'; '.join(g['style'])}" if g["style"] else ""])))
             reply = draft_reply(c, facts, recent, revise_note=note)
             if not guard_check(reply, source)["ok"]:
                 reply = draft_reply(c, "", recent,
-                                    revise_note="\nFIX: write it with NO numbers and NO factual claims.")
+                                    revise_note="\nFIX: write it with NO numbers, NO factual claims, "
+                                                "no dashes, first person singular.")
         if _too_similar(reply, recent):
             reply = draft_reply(c, facts, recent + [reply],
                                 revise_note="\nFIX: structure this reply differently from all previous ones.")
-        c["reply"] = reply[:MAX_CHARS]
+        c["reply"] = style_sanitize(reply)[:MAX_CHARS]
         c.setdefault("evidence", "grounded" if facts else "no-facts (claim-free)")
         recent.append(reply)
         del recent[:-RECENT_MAX]
@@ -392,14 +420,43 @@ def light_reply(c: dict, state: dict) -> dict:
     recent = state.setdefault("recent_replies", [])
     try:
         c["reply"] = draft_reply(c, "", recent)
+        if guard_check(c["reply"], "")["style"]:
+            c["reply"] = draft_reply(c, "", recent,
+                                     revise_note="\nFIX: no dashes, first person singular (I/me).")
         if _too_similar(c["reply"], recent):
             c["reply"] = draft_reply(c, "", recent + [c["reply"]],
                                      revise_note="\nFIX: phrase it differently from all previous ones.")
+        c["reply"] = style_sanitize(c["reply"])
         recent.append(c["reply"])
         del recent[:-RECENT_MAX]
     except Exception:
         c["reply"] = ""
     return c
+
+
+# ── Disposition: who needs a human? ──────────────────────────────────────────────────────
+AUTO_SEND = os.environ.get("AUTO_SEND", "0") == "1"
+AUTO_CONFIDENCE = float(os.environ.get("AUTO_CONFIDENCE", 0.85))
+
+
+def route(c: dict) -> str:
+    """auto | review | ignore — deterministic gates on top of the classifier.
+    auto is only possible for praise/other with high confidence AND a reply with zero
+    factual surface (no digits, no quotes, no domain keywords, no style violations)."""
+    cls = c.get("class", "other")
+    if cls in ("troll", "ignore"):
+        return "ignore"
+    if cls in ("factual", "question", "followup"):
+        return "review"
+    r = (c.get("reply") or "").strip()
+    if (AUTO_SEND and c.get("confidence", 0) >= AUTO_CONFIDENCE and r
+            and not any(ch.isdigit() for ch in r)
+            and not any(q in r for q in '"“”„')     # any quote char forces review
+            and not any(k in r.upper() for k in DOMAIN_KEYWORDS)
+            and not guard_check(r, "")["style"]
+            and len(r) <= MAX_CHARS):
+        return "auto"
+    return "review"
 
 
 # ── Queue + publishing ───────────────────────────────────────────────────────────────────
@@ -412,11 +469,25 @@ def write_queue(items: list):
         QUEUE.write_text(QUEUE_HEADER)
     with open(QUEUE, "a") as f:
         for c in items:
-            status = "❌" if c.get("class") == "troll" else "⬜"
+            status = {"ignore": "❌", "auto": "✅🤖"}.get(c.get("disposition"), "⬜")
             f.write(f"| {status} | {datetime.now().strftime('%d.%m. %H:%M')} | {c['platform'][:2]} "
                     f"| {_esc(c['user'])[:20]} | {_esc(c['text'])[:120]} | {c.get('class','?')} "
                     f"| {_esc(c.get('reply',''))[:MAX_CHARS]} | `{c['id']}` "
                     f"| {_esc(c.get('evidence',''))[:60]} |\n")
+
+
+def _publish(c: dict, s: dict) -> bool:
+    try:
+        if c["platform"].startswith("in"):
+            _post_api(f"{c['id']}/replies", message=c["reply"])
+        else:
+            _post_api(f"{c['id']}/comments", message=c["reply"])
+        s["replied"][c["id"]] = {"ts": datetime.now().isoformat(timespec="seconds"),
+                                 "reply": c["reply"], "platform": c["platform"]}
+        return True
+    except Exception as e:
+        print(f"⚠️ publish {c['id']}: {e}")
+        return False
 
 
 def collect():
@@ -427,21 +498,29 @@ def collect():
     if not fresh:
         return
     items = classify(fresh)
-    done = []
+    done, auto_sent = [], 0
     for c in items:
         if c.get("class") in ("factual", "question", "followup"):
             done.append(grounded_reply(c, s))
-        elif c.get("class") == "troll":
+        elif c.get("class") in ("troll", "ignore"):
             c["reply"] = ""
             done.append(c)
         else:
             done.append(light_reply(c, s))
+    for c in done:                                       # Triage: auto | review | ignore
+        c["disposition"] = route(c)
+        if c["disposition"] == "auto" and _publish(c, s):
+            auto_sent += 1
+        elif c["disposition"] == "auto":
+            c["disposition"] = "review"                  # publish failed → human decides
     write_queue(done)
     for c in fresh:
         s["seen"][c["id"]] = datetime.now().isoformat(timespec="seconds")
     _save_state(s)
     from collections import Counter
     print("classes:", dict(Counter(c.get("class", "?") for c in done)))
+    print("dispositions:", dict(Counter(c.get("disposition", "?") for c in done)),
+          f"· auto-published: {auto_sent}")
     print(f"queue: {QUEUE}")
 
 
@@ -452,7 +531,7 @@ def post(dry: bool = False):
     lines = QUEUE.read_text().splitlines()
     posted = 0
     for n, ln in enumerate(lines):
-        if not ln.startswith("| ✅"):
+        if not ln.startswith("| ✅ |"):        # exakt: der ✅📤-Stempel darf NIE erneut posten
             continue
         cells = [x.strip() for x in ln.strip().strip("|").split("|")]
         if len(cells) < 8:
