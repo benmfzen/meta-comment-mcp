@@ -633,10 +633,12 @@ def post(dry: bool = False):
     lines = QUEUE.read_text().splitlines()
     posted = 0
     for n, ln in enumerate(lines):
-        if not ln.startswith("| ✅ |"):        # exakt: der ✅📤-Stempel darf NIE erneut posten
+        if not ln.strip().startswith("|"):
             continue
         cells = [x.strip() for x in ln.strip().strip("|").split("|")]
-        if len(cells) < 8:
+        # cell-based status check: editors (Obsidian etc.) re-align tables with padding,
+        # so prefix matching breaks. ✅ posts, ✅📤 (already sent) never posts again.
+        if len(cells) < 8 or cells[0] != "✅":
             continue
         platform, reply, cid = cells[2], cells[6], cells[7].strip("`")
         if cid in s["replied"] or not reply:
@@ -654,7 +656,7 @@ def post(dry: bool = False):
                 _post_api(f"{cid}/comments", message=reply)
             s["replied"][cid] = {"ts": datetime.now().isoformat(timespec="seconds"),
                                  "reply": reply, "platform": platform}
-            lines[n] = ln.replace("| ✅ |", "| ✅📤 |", 1)
+            lines[n] = re.sub(r"^(\|\s*)✅(\s*\|)", r"\g<1>✅📤\g<2>", ln, count=1)
             posted += 1
             print(f"📤 [{platform}] {reply[:60]}")
         except Exception as e:

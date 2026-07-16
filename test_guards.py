@@ -85,6 +85,21 @@ with tempfile.TemporaryDirectory() as td:
     cb.post(dry=False)
     check("idempotent: second run posts nothing", calls == [])
 
+# ── editor-formatted (padded) rows still work ───────────────────────────────────────────
+calls = []
+with tempfile.TemporaryDirectory() as td:
+    cb.QUEUE = Path(td) / "q.md"
+    cb.STATE = Path(td) / "state.json"
+    cb.STATE_DIR = Path(td)
+    cb.QUEUE.write_text(cb.QUEUE_HEADER
+        + "| ✅      | d    | in   | u | c | praise | padded reply | `id_pad` |  |\n"
+        + "| ✅📤    | d    | in   | u | c | praise | already sent | `id_sent` |  |\n")
+    cb.STATE.write_text(json.dumps({"seen": {}, "replied": {}, "recent_replies": []}))
+    cb.post(dry=False)
+    check("padded ✅ row posts (Obsidian realignment)", calls == ["id_pad/replies"])
+    check("padded ✅📤 never reposts", "id_sent/replies" not in calls)
+    check("padded row got stamped", "✅📤" in [ln for ln in cb.QUEUE.read_text().splitlines() if "id_pad" in ln][0])
+
 # ── drip: batch cap leaves the rest approved ────────────────────────────────────────────
 calls = []
 with tempfile.TemporaryDirectory() as td:
