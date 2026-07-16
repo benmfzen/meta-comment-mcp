@@ -358,6 +358,11 @@ def guard_check(reply: str, source: str) -> dict:
         style.append("em/en dash (use commas or periods)")
     if re.search(r"\b(we|us|our|ours)\b", _QUOTE_RE.sub("", reply), re.I):
         style.append('first person plural (say "I/me", one person runs this channel)')
+    ROOKIE = ("might have to try", "have to try that", "i'll have to test", "ill have to test",
+              "never thought of that", "sounds like it could", "might give that a go",
+              "will have to check that out")
+    if any(ph in reply.lower() for ph in ROOKIE):
+        style.append("rookie phrasing (speak from experience, not like a novice)")
     return {"fake_quotes": fake_quotes, "unbacked_numbers": unbacked_numbers,
             "unbacked_keywords": unbacked_keywords, "needs_quote": needs_quote,
             "style": style,
@@ -429,6 +434,11 @@ FACTS (your ONLY source of truth — claim nothing beyond it):
 {facts or '(no verified facts available → make NO factual claims, no numbers)'}
 
 RULES: under {MAX_CHARS} characters · in {LANG} · warm and human, no bot voice · max 1 emoji.
+AUTHORITY (hard): you speak from real experience with this domain. Judge ideas from
+knowledge ("that combo does real work"), NEVER like a novice discovering them: no
+"might have to try that", "I'll have to test", "never thought of that". Honest openness
+only as expert framing ("numbers aren't out yet"), not beginner curiosity.
+
 STYLE (humanizer rules, hard):
 - First person singular only: I / me / my. NEVER "we/us/our" (one person runs this channel:
   "you got me", not "you got us").

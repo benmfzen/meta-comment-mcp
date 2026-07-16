@@ -42,6 +42,9 @@ check("'our' inside quote is not a style hit",
       not cb.guard_check('The sheet says "our units gain 1"... wild.', 'x says "our units gain 1" ok')["style"])
 check("sanitize kills dashes", "—" not in cb.style_sanitize("a — b – c"))
 
+check("rookie phrase flagged", cb.guard_check("Might have to try that!", "")["style"])
+check("expert phrasing passes", not cb.guard_check("That combo does real work.", "")["style"])
+
 # ── routing gates ────────────────────────────────────────────────────────────────────────
 check("troll → ignore", cb.route({"class": "troll"}) == "ignore")
 check("ignore → ignore", cb.route({"class": "ignore"}) == "ignore")
