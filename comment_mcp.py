@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """comment_mcp — MCP server (stdio) for the comment pipeline.
 
-Wraps comment_bot (Instagram/Facebook via the Meta Graph API) as MCP tools so any
-MCP client — Claude Code, Claude Desktop, your own agent — can pull and classify
-comments without shelling out:
+Wraps comment_bot (Instagram/Facebook via the Meta Graph API, YouTube via the YouTube
+Data API v3 — optional, see youtube_comments.py) as MCP tools so any MCP client — Claude
+Code, Claude Desktop, your own agent — can pull and classify comments without shelling out:
 
   fetch_comments        → raw unanswered comments (fast, no LLM)
   collect_and_classify  → full run: collect + classify/draft replies
@@ -22,11 +22,13 @@ import comment_bot  # noqa: E402
 
 TOOLS = [
     {"name": "fetch_comments",
-     "description": "Pull unanswered comments from the configured Instagram account and "
-                    "Facebook page's recent reels — raw, no classification. Fast.",
+     "description": "Pull unanswered comments from the configured Instagram account, "
+                    "Facebook page's recent reels, and YouTube channel — raw, no "
+                    "classification. Fast. YouTube only runs if YOUTUBE_ENV is set up "
+                    "(youtube_auth_setup.py); otherwise it's skipped without error.",
      "inputSchema": {"type": "object", "properties": {
-         "platforms": {"type": "array", "items": {"enum": ["instagram", "facebook"]},
-                       "description": "default: both"},
+         "platforms": {"type": "array", "items": {"enum": ["instagram", "facebook", "youtube"]},
+                       "description": "default: all three"},
          "media_window": {"type": "integer", "description": "how many recent posts per platform (default 25)"}},
          "additionalProperties": False}},
     {"name": "collect_and_classify",
@@ -49,7 +51,7 @@ TOOLS = [
 
 
 def t_fetch(args: dict):
-    platforms = args.get("platforms") or ["instagram", "facebook"]
+    platforms = args.get("platforms") or ["instagram", "facebook", "youtube"]
     if args.get("media_window"):
         comment_bot.MEDIA_WINDOW = int(args["media_window"])
     out = []
@@ -57,6 +59,8 @@ def t_fetch(args: dict):
         out += comment_bot.fetch_ig()
     if "facebook" in platforms:
         out += comment_bot.fetch_fb()
+    if "youtube" in platforms:
+        out += comment_bot.fetch_yt()
     seen = comment_bot._state()["seen"]
     fresh = [c for c in out if c["id"] not in seen and c["text"].strip()]
     return {"total_unanswered": len(out), "new_since_last_run": len(fresh), "comments": out}
@@ -65,7 +69,7 @@ def t_fetch(args: dict):
 def t_collect(args: dict):
     write = args.get("write_queue", True)
     s = comment_bot._state()
-    fresh = [c for c in comment_bot.fetch_ig() + comment_bot.fetch_fb()
+    fresh = [c for c in comment_bot.fetch_ig() + comment_bot.fetch_fb() + comment_bot.fetch_yt()
              + comment_bot.fetch_followups(s)
              if c["id"] not in s["seen"] and c["text"].strip()]
     if not fresh:

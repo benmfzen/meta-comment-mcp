@@ -3,20 +3,21 @@
 ![tests](https://github.com/benmfzen/meta-comment-mcp/actions/workflows/tests.yml/badge.svg)
 
 **A production-oriented, human-supervised agent workflow: grounded comment automation for
-Instagram & Facebook, as a CLI and a zero-dependency MCP server.**
+Instagram, Facebook & YouTube, as a CLI and a zero-dependency MCP server.**
 
-Point it at three things — your **Meta token**, your **grounding source**, your **language** — and it
-pulls every unanswered comment from your recent reels, classifies it, triages it (auto / review /
-ignore), drafts replies that are *checked* against your facts, and publishes only what passed its
-gates or your review. Built for and operated on a real creator channel
+Point it at your **Meta token**, your **grounding source**, and your **language** (YouTube is
+optional, one OAuth setup step away) — and it pulls every unanswered comment from your recent
+reels and videos, classifies it, triages it (auto / review / ignore), drafts replies that are
+*checked* against your facts, and publishes only what passed its gates or your review. Built for
+and operated on a real creator channel
 ([Da Big Red Button](https://linktr.ee/dabigredbutton), Warhammer 40k).
 
 ## Architecture
 
 ```
-                 ┌────────────── collect (Meta Graph API, throttled) ──────────────┐
-                 │   recent IG reels + FB reels + follow-ups on our own replies    │
-                 └──────────────────────────────┬───────────────────────────────---┘
+        ┌── collect (Meta Graph API, throttled + YouTube Data API v3, optional) ───┐
+        │  recent IG reels + FB reels + YouTube videos + follow-ups on our replies │
+        └──────────────────────────────────────┬───────────────────────────────---┘
                                                 ▼
                                       classify (LLM, batched)
                             praise · question · factual · troll · ignore
@@ -120,7 +121,19 @@ queue + `state.json` (both git-ignorable, both human-readable).
      Whatever it prints is the single source of truth replies may quote.
    - `FACTS_DIR=/path/to/knowledge` — folder of markdown files, naive keyword retriever.
 
-4. **Voice, language, autonomy** (optional):
+4. **YouTube** (optional — skip and IG/FB run unaffected):
+   - Google Cloud Console: enable "YouTube Data API v3", set the OAuth consent screen to
+     External + Testing (add yourself as a test user — no Google review needed), create an
+     OAuth client of type "Desktop app", copy its Client ID + Client Secret.
+   - **Pick the Google account that actually owns the channel** — YouTube Studio → Settings →
+     Permissions shows the real owner. The channel's *display name* in account pickers is not
+     proof of ownership; picking the wrong account authorizes silently and
+     `channels.list(mine=true)` just returns zero channels.
+   - Run once: `python3 youtube_auth_setup.py <CLIENT_ID> <CLIENT_SECRET>` — opens the consent
+     screen, writes `~/.config/youtube/.env` (override with `YOUTUBE_ENV`). Test with
+     `python3 youtube_comments.py fetch`.
+
+5. **Voice, language, autonomy** (optional):
 
    ```ini
    REPLY_LANGUAGE=English
@@ -140,7 +153,8 @@ swap `_llm()` for any model.
 python3 comment_bot.py collect         # pull → classify → triage → ground → draft → queue
 python3 comment_bot.py post --dry-run  # preview approved rows
 python3 comment_bot.py post            # publish approved rows
-python3 test_guards.py                 # 24 deterministic tests (CI runs these)
+python3 youtube_comments.py fetch      # debug: show unanswered YouTube comments (optional)
+python3 test_guards.py                 # deterministic tests (CI runs these)
 python3 eval.py                        # measure classifier + routing on the labeled set
 ```
 
@@ -150,7 +164,7 @@ python3 eval.py                        # measure classifier + routing on the lab
 
 | Tool | What it does |
 |---|---|
-| `fetch_comments` | Raw unanswered comments from recent reels (fast, no LLM) |
+| `fetch_comments` | Raw unanswered comments from recent reels/videos (fast, no LLM) |
 | `collect_and_classify` | Full guarded run: collect → classify → triage → ground → draft → queue |
 | `queue_status` | Queue counts: open / approved / published / skipped |
 | `post_approved` | Publish exactly the human-approved rows — `dry_run` defaults to true |
@@ -161,8 +175,12 @@ claude mcp add --scope user my-comments -- python3 /path/to/comment_mcp.py
 
 ## Honest limitations
 
-- TikTok & YouTube adapters are not included (YouTube: straightforward via the Data API; TikTok:
-  needs an audited Business API app). Classifier, guards, queue and loop are platform-agnostic.
+- TikTok isn't included — it needs an audited Business API app, a materially higher bar than
+  Meta's or YouTube's OAuth setup. Classifier, guards, queue and loop are platform-agnostic, so
+  adding a fourth `fetch_x()`/dispatch branch is the same shape of work YouTube just was.
+- The YouTube integration reuses the classifier, guards and queue as-is but doesn't yet run its
+  own follow-up *sentiment* analysis the way IG/FB's lesson loop does — `fetch_followups()` pulls
+  YouTube reply threads, but the "lesson" write-back was validated on Meta data only so far.
 - Guards check *presence in the source*, not semantics.
 - The eval set is small and partly synthetic — it's a harness, not a benchmark. Grow it with your
   real labeled comments.

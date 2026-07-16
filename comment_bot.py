@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
-"""comment_bot — grounded, human-in-the-loop comment automation for Instagram & Facebook.
+"""comment_bot — grounded, human-in-the-loop comment automation for Instagram, Facebook & YouTube.
 
 The pipeline (queue-first by design):
 
-  collect → pull unanswered comments from your recent IG reels + FB page reels
-            (Meta Graph API), classify them (praise/question/factual/troll/other),
-            ground factual ones against YOUR knowledge source, draft replies in
-            your voice — then append everything to a human review queue.
+  collect → pull unanswered comments from your recent IG reels, FB page reels
+            (Meta Graph API) and YouTube videos (YouTube Data API v3, optional —
+            see youtube_comments.py), classify them (praise/question/factual/
+            troll/other), ground factual ones against YOUR knowledge source,
+            draft replies in your voice — then append everything to a human
+            review queue.
   post    → publish ONLY the rows you approved (status ✅).
 
 What makes it different — the guard stack (all deterministic, not prompt-hope):
@@ -31,6 +33,10 @@ What makes it different — the guard stack (all deterministic, not prompt-hope)
 Configuration (env):
   META_ENV          path to env file with META_PAGE_TOKEN / META_PAGE_ID /
                     META_IG_USER_ID       (default ~/.config/meta/.env)
+  YOUTUBE_ENV       optional — path to env file with CLIENT_ID / CLIENT_SECRET /
+                    REFRESH_TOKEN / CHANNEL_ID (default ~/.config/youtube/.env).
+                    One-time setup: youtube_auth_setup.py. Missing file = YouTube
+                    is silently skipped, IG/FB run unaffected.
   GROUNDING_CMD     executable; receives JSON {entities, comment, context} on
                     stdin, prints a facts block (your SSOT — quoted verbatim)
   FACTS_DIR         alternative: folder of .md files used as a naive fact base
@@ -200,7 +206,36 @@ def _slice_array(text: str) -> list:
     return json.loads(text[i:j + 1])
 
 
-# ── Collection (IG + FB + follow-ups on our own replies) ────────────────────────────────
+def _reply_dispatch(platform: str, comment_id: str, text: str) -> dict:
+    """Publish a reply, tolerant of the full platform name ('instagram') or the 2-char
+    abbreviation the queue table stores ('in') — write_queue() truncates to that. Both
+    callers (_publish(), post()) used to inline `if platform.startswith("in"): IG else: FB`
+    — with a third platform that silently misroutes YouTube replies to the Facebook API
+    (wrong endpoint, wrong id semantics). YouTube needs OAuth2, not a Meta access token,
+    hence the separate module — imported lazily so it's optional (see YOUTUBE_ENV above)."""
+    p = platform[:2].lower()
+    if p == "in":
+        return _post_api(f"{comment_id}/replies", message=text)
+    if p == "fa":
+        return _post_api(f"{comment_id}/comments", message=text)
+    if p == "yo":
+        import youtube_comments
+        return youtube_comments.reply(comment_id, text)
+    raise ValueError(f"unknown platform {platform!r}")
+
+
+# ── Collection (IG + FB + YouTube + follow-ups on our own replies) ──────────────────────
+def fetch_yt() -> list:
+    """Fail-soft: without YOUTUBE_ENV (setup not run), YouTube is simply skipped —
+    IG/FB continue unaffected."""
+    try:
+        import youtube_comments
+        return youtube_comments.fetch()
+    except Exception as e:
+        print(f"⚠️ YouTube skipped ({type(e).__name__}: {e})")
+        return []
+
+
 def fetch_ig() -> list:
     env, out = _env(), []
     for m in _get_all(f"{env['META_IG_USER_ID']}/media",
@@ -234,11 +269,14 @@ def fetch_followups(state: dict) -> list:
     """Replies to OUR published replies — the feedback loop's return channel."""
     env, out = _env(), []
     own_ig = os.environ.get("IG_USERNAME", "").lower()
+    yt = None       # lazy-imported only if a YouTube record is actually present
     for cid, rec in list(state.get("replied", {}).items())[-100:]:
         if not isinstance(rec, dict):
             continue
+        platform = rec.get("platform", "")
+        p = platform[:2].lower()
         try:
-            if rec.get("platform", "").startswith("in"):
+            if p == "in":
                 orig = _get(cid, fields="text").get("text", "")
                 kids = _get(f"{cid}/replies", fields="id,text,username").get("data", [])
                 for k in kids:
@@ -247,6 +285,16 @@ def fetch_followups(state: dict) -> list:
                     out.append({"platform": "instagram", "id": k["id"], "user": k.get("username", "?"),
                                 "text": k.get("text") or "", "video": "", "class": "followup",
                                 "thread": {"original": orig, "our_reply": rec.get("reply", "")}})
+            elif p == "yo":
+                if yt is None:
+                    import youtube_comments
+                    yt = youtube_comments
+                for k in yt.fetch_replies(cid):
+                    sn = k.get("snippet", {})
+                    out.append({"platform": "youtube", "id": k["id"],
+                                "user": sn.get("authorDisplayName", "?"),
+                                "text": sn.get("textOriginal") or "", "video": "", "class": "followup",
+                                "thread": {"original": "", "our_reply": rec.get("reply", "")}})
             else:
                 orig = _get(cid, fields="message").get("message", "")
                 kids = _get(f"{cid}/comments", fields="id,message,from").get("data", [])
@@ -571,10 +619,7 @@ def write_queue(items: list):
 
 def _publish(c: dict, s: dict) -> bool:
     try:
-        if c["platform"].startswith("in"):
-            _post_api(f"{c['id']}/replies", message=c["reply"])
-        else:
-            _post_api(f"{c['id']}/comments", message=c["reply"])
+        _reply_dispatch(c["platform"], c["id"], c["reply"])
         s["replied"][c["id"]] = {"ts": datetime.now().isoformat(timespec="seconds"),
                                  "reply": c["reply"], "platform": c["platform"]}
         return True
@@ -585,7 +630,7 @@ def _publish(c: dict, s: dict) -> bool:
 
 def collect():
     s = _state()
-    fresh = [c for c in fetch_ig() + fetch_fb() + fetch_followups(s)
+    fresh = [c for c in fetch_ig() + fetch_fb() + fetch_yt() + fetch_followups(s)
              if c["id"] not in s["seen"] and c["text"].strip()]
     print(f"{len(fresh)} new unanswered comments")
     if not fresh:
@@ -650,10 +695,7 @@ def post(dry: bool = False):
         if posted:
             _jitter()
         try:
-            if platform.startswith("in"):
-                _post_api(f"{cid}/replies", message=reply)
-            else:
-                _post_api(f"{cid}/comments", message=reply)
+            _reply_dispatch(platform, cid, reply)
             s["replied"][cid] = {"ts": datetime.now().isoformat(timespec="seconds"),
                                  "reply": reply, "platform": platform}
             lines[n] = re.sub(r"^(\|\s*)✅(\s*\|)", r"\g<1>✅📤\g<2>", ln, count=1)

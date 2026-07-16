@@ -152,5 +152,31 @@ try:
 except ValueError:
     check("garbage raises cleanly", True)
 
+# ── platform dispatcher: the exact bug a 3rd platform used to hit ───────────────────────
+# _publish()/post() used to inline `if platform.startswith("in"): IG else: FB` — with
+# YouTube as a 3rd platform that silently misroutes to the Facebook endpoint. Pin the
+# dispatcher's routing for every accepted spelling instead.
+import youtube_comments  # noqa: E402
+calls = []
+cb._post_api = lambda path, **kw: calls.append(("meta", path)) or {}
+youtube_comments.reply = lambda cid, text: calls.append(("youtube", cid)) or {}
+
+for platform, expect in [("instagram", ("meta", "cX/replies")), ("in", ("meta", "cX/replies")),
+                         ("facebook", ("meta", "cX/comments")), ("fa", ("meta", "cX/comments")),
+                         ("youtube", ("youtube", "cX")), ("yo", ("youtube", "cX"))]:
+    calls.clear()
+    cb._reply_dispatch(platform, "cX", "reply text")
+    check(f"dispatch({platform!r}) routes correctly", calls == [expect])
+
+try:
+    cb._reply_dispatch("tiktok", "cX", "reply text")
+    check("unknown platform raises", False)
+except ValueError:
+    check("unknown platform raises", True)
+
+with tempfile.TemporaryDirectory() as td:
+    youtube_comments.ENV = Path(td) / "missing.env"
+    check("fetch_yt() fails soft (returns []) when YOUTUBE_ENV is missing", cb.fetch_yt() == [])
+
 print("----")
 raise SystemExit(1 if fails else 0)
