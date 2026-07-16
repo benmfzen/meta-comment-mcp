@@ -81,6 +81,33 @@ with tempfile.TemporaryDirectory() as td:
     cb.post(dry=False)
     check("idempotent: second run posts nothing", calls == [])
 
+# ── pagination follows paging.next ───────────────────────────────────────────────────────
+pages = [{"data": [{"id": 1}, {"id": 2}], "paging": {"next": "http://x/page2"}},
+         {"data": [{"id": 3}]}]
+cb._request = lambda url, **kw: pages.pop(0)
+check("pagination follows next", [d["id"] for d in cb._get_all("edge")] == [1, 2, 3])
+
+# ── strict model-output validation ───────────────────────────────────────────────────────
+part = [{"platform": "p", "user": "u", "text": "t", "video": "v"} for _ in range(2)]
+cb._llm = lambda *a, **k: json.dumps([
+    {"i": 0, "class": "nonsense", "confidence": "high", "entities": "notalist"},
+    {"i": 0, "class": "praise", "confidence": 0.9},          # duplicate index
+    {"i": 99, "class": "praise", "confidence": 0.9},         # out of range
+    {"i": 1, "class": "troll", "confidence": 7}])            # confidence out of bounds
+res = cb._classify_once(part)
+check("invalid class → other", res[0]["class"] == "other")
+check("invalid confidence → 0.0", res[0]["confidence"] == 0.0)
+check("invalid entities → []", res[0]["entities"] == [])
+check("duplicate/out-of-range indices dropped", len(res) == 2)
+check("confidence clamped to 1.0", res[1]["confidence"] == 1.0)
+
+# ── atomic write leaves no tmp behind ────────────────────────────────────────────────────
+with tempfile.TemporaryDirectory() as td:
+    p = Path(td) / "f.json"
+    cb._atomic_write(p, "hello")
+    check("atomic write lands", p.read_text() == "hello")
+    check("no tmp residue", not list(Path(td).glob("*.tmp")))
+
 # ── garbage model output tolerance ───────────────────────────────────────────────────────
 check("array sliced out of chatter",
       cb._slice_array('Sure! Here you go: [{"i":0}] hope that helps') == [{"i": 0}])

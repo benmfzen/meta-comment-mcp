@@ -53,6 +53,7 @@ import shutil
 import subprocess
 import sys
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from datetime import datetime
@@ -95,9 +96,26 @@ def _llm(prompt: str, timeout_s: int = 240) -> str:
     return p.stdout
 
 
+_env_cache = {"mtime": None, "data": {}}
+
+
 def _env() -> dict:
-    return dict(ln.split("=", 1) for ln in ENV.read_text().splitlines()
-                if "=" in ln and not ln.startswith("#"))
+    """Tolerant .env parser (export/quotes/whitespace/inline comments), cached by mtime."""
+    mtime = ENV.stat().st_mtime
+    if _env_cache["mtime"] == mtime:
+        return _env_cache["data"]
+    d = {}
+    for ln in ENV.read_text().splitlines():
+        ln = ln.strip()
+        if not ln or ln.startswith("#") or "=" not in ln:
+            continue
+        if ln.startswith("export "):
+            ln = ln[7:]
+        k, v = ln.split("=", 1)
+        v = v.split(" #")[0].strip().strip("'\"")
+        d[k.strip()] = v
+    _env_cache.update(mtime=mtime, data=d)
+    return d
 
 
 _last = [0.0]
@@ -109,22 +127,42 @@ def _throttle():
         time.sleep(wait)
 
 
+def _request(url: str, data: bytes = None, method: str = "GET", retries: int = 3) -> dict:
+    """Graph call with backoff on 429/5xx and readable API errors."""
+    for attempt in range(retries):
+        _throttle()
+        try:
+            req = urllib.request.Request(url, data=data, method=method)
+            with urllib.request.urlopen(req, timeout=30) as r:
+                _last[0] = time.time()
+                return json.loads(r.read())
+        except urllib.error.HTTPError as e:
+            body = e.read().decode(errors="ignore")[:300]
+            _last[0] = time.time()
+            if e.code in (429, 500, 502, 503) and attempt < retries - 1:
+                time.sleep(2 ** attempt * THROTTLE_S)
+                continue
+            raise RuntimeError(f"Graph API {e.code}: {body}") from None
+
+
 def _get(path: str, **params) -> dict:
-    _throttle()
-    params.setdefault("access_token", _env()["META_PAGE_TOKEN"].strip())
-    with urllib.request.urlopen(f"{GRAPH}/{path}?{urllib.parse.urlencode(params)}", timeout=30) as r:
-        _last[0] = time.time()
-        return json.loads(r.read())
+    params.setdefault("access_token", _env()["META_PAGE_TOKEN"])
+    return _request(f"{GRAPH}/{path}?{urllib.parse.urlencode(params)}")
+
+
+def _get_all(path: str, cap: int = 200, **params) -> list:
+    """Follow paging.next so 'every unanswered comment' actually means every (README promise)."""
+    out, url = [], f"{GRAPH}/{path}?{urllib.parse.urlencode({**params, 'access_token': _env()['META_PAGE_TOKEN']})}"
+    while url and len(out) < cap:
+        d = _request(url)
+        out += d.get("data", [])
+        url = (d.get("paging") or {}).get("next")
+    return out[:cap]
 
 
 def _post_api(path: str, **params) -> dict:
-    _throttle()
-    params.setdefault("access_token", _env()["META_PAGE_TOKEN"].strip())
-    req = urllib.request.Request(f"{GRAPH}/{path}", data=urllib.parse.urlencode(params).encode(),
-                                 method="POST")
-    with urllib.request.urlopen(req, timeout=30) as r:
-        _last[0] = time.time()
-        return json.loads(r.read())
+    params.setdefault("access_token", _env()["META_PAGE_TOKEN"])
+    return _request(f"{GRAPH}/{path}", data=urllib.parse.urlencode(params).encode(), method="POST")
 
 
 def _state() -> dict:
@@ -133,9 +171,16 @@ def _state() -> dict:
     return {"seen": {}, "replied": {}, "recent_replies": []}
 
 
+def _atomic_write(path: Path, text: str):
+    """tmp + os.replace: a crash mid-write can never corrupt state or queue."""
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(text)
+    os.replace(tmp, path)
+
+
 def _save_state(s: dict):
     STATE_DIR.mkdir(parents=True, exist_ok=True)
-    STATE.write_text(json.dumps(s, indent=1, ensure_ascii=False))
+    _atomic_write(STATE, json.dumps(s, indent=1, ensure_ascii=False))
 
 
 def _slice_array(text: str) -> list:
@@ -148,10 +193,10 @@ def _slice_array(text: str) -> list:
 # ── Collection (IG + FB + follow-ups on our own replies) ────────────────────────────────
 def fetch_ig() -> list:
     env, out = _env(), []
-    for m in _get(f"{env['META_IG_USER_ID'].strip()}/media",
-                  fields="id,caption", limit=MEDIA_WINDOW).get("data", []):
-        for c in _get(f"{m['id']}/comments",
-                      fields="id,text,username,timestamp,replies{id}", limit=25).get("data", []):
+    for m in _get_all(f"{env['META_IG_USER_ID']}/media",
+                      fields="id,caption", limit=MEDIA_WINDOW, cap=MEDIA_WINDOW):
+        for c in _get_all(f"{m['id']}/comments",
+                          fields="id,text,username,timestamp,replies{id}", limit=25):
             if c.get("replies", {}).get("data"):
                 continue
             out.append({"platform": "instagram", "id": c["id"], "user": c.get("username", "?"),
@@ -161,14 +206,14 @@ def fetch_ig() -> list:
 
 def fetch_fb() -> list:
     env, out = _env(), []
-    for v in _get(f"{env['META_PAGE_ID'].strip()}/video_reels",
-                  fields="id,description", limit=MEDIA_WINDOW).get("data", []):
-        for c in _get(f"{v['id']}/comments",
-                      fields="id,message,from,comment_count", limit=25).get("data", []):
+    for v in _get_all(f"{env['META_PAGE_ID']}/video_reels",
+                      fields="id,description", limit=MEDIA_WINDOW, cap=MEDIA_WINDOW):
+        for c in _get_all(f"{v['id']}/comments",
+                          fields="id,message,from,comment_count", limit=25):
             if c.get("comment_count", 0) > 0:
                 continue
             frm = c.get("from") or {}
-            if str(frm.get("id")) == env["META_PAGE_ID"].strip():
+            if str(frm.get("id")) == env["META_PAGE_ID"]:
                 continue
             out.append({"platform": "facebook", "id": c["id"], "user": frm.get("name", "?"),
                         "text": c.get("message") or "", "video": (v.get("description") or "")[:60]})
@@ -240,13 +285,25 @@ def _classify_once(part: list) -> list:
               f'ONLY JSON: [{{"i":0,"class":"...","confidence":0.9,'
               f'"entities":["thing the comment refers to"]}}]\n\n'
               + "\n\n".join(blocks))
-    out = []
+    out, seen_idx = [], set()
+    VALID = {"praise", "question", "factual", "troll", "ignore", "other"}
     for r in _slice_array(_llm(prompt, 180)):
-        c = dict(part[int(r["i"])])
-        c["class"] = r.get("class", "other")
-        c["confidence"] = float(r.get("confidence", 0) or 0)
-        c["entities"] = r.get("entities") or []
-        out.append(c)
+        try:                                   # strict validation: never trust model output shape
+            i = int(r["i"])
+            if i in seen_idx or not 0 <= i < len(part):
+                continue
+            seen_idx.add(i)
+            c = dict(part[i])
+            c["class"] = r.get("class") if r.get("class") in VALID else "other"
+            try:
+                c["confidence"] = min(1.0, max(0.0, float(r.get("confidence", 0))))
+            except (TypeError, ValueError):
+                c["confidence"] = 0.0
+            ents = r.get("entities")
+            c["entities"] = [str(e)[:60] for e in ents[:5]] if isinstance(ents, list) else []
+            out.append(c)
+        except (KeyError, TypeError, ValueError):
+            continue
     return out
 
 
@@ -572,7 +629,7 @@ def post(dry: bool = False):
         except Exception as e:
             print(f"⚠️ {cid}: {e}")
     if not dry:
-        QUEUE.write_text("\n".join(lines) + "\n")
+        _atomic_write(QUEUE, "\n".join(lines) + "\n")
         _save_state(s)
     print(f"{posted} replies {'planned' if dry else 'published'}")
 

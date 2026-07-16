@@ -135,15 +135,22 @@ def main():
         except json.JSONDecodeError:
             continue
         method, id_ = m.get("method"), m.get("id")
+        params = m.get("params") or {}
         if method == "initialize":
-            reply(id_, {"protocolVersion": m["params"].get("protocolVersion", "2024-11-05"),
+            reply(id_, {"protocolVersion": params.get("protocolVersion", "2024-11-05"),
                         "capabilities": {"tools": {}},
-                        "serverInfo": {"name": "dbrb-comments", "version": "1.0.0"}})
+                        "serverInfo": {"name": "dbrb-comments", "version": "1.2.0"}})
         elif method == "tools/list":
             reply(id_, {"tools": TOOLS})
         elif method == "tools/call":
-            name = m["params"]["name"]
-            args = m["params"].get("arguments") or {}
+            name = params.get("name")
+            args = params.get("arguments") or {}
+            if name not in HANDLERS:
+                reply(id_, error=f"unknown tool: {name}")
+                continue
+            if not isinstance(args, dict):
+                reply(id_, error="arguments must be an object")
+                continue
             try:
                 res = HANDLERS[name](args)
                 reply(id_, {"content": [{"type": "text", "text": json.dumps(res, ensure_ascii=False)}]})
