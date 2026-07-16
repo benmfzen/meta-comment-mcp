@@ -74,6 +74,16 @@ PERSONA = os.environ.get("COMMENT_PERSONA",
                          "You are the comment voice of a creator channel: honest, warm, expert, human.")
 DOMAIN_KEYWORDS = [k.strip().upper() for k in os.environ.get("DOMAIN_KEYWORDS", "").split(",") if k.strip()]
 RECENT_MAX, SIM_LIMIT = 50, 0.72
+POST_BATCH_MAX = int(os.environ.get("POST_BATCH_MAX", 6))     # max publishes per run (drip)
+POST_JITTER_S = os.environ.get("POST_JITTER_S", "20-90")      # random pause between publishes
+
+
+def _jitter():
+    """Human-looking spacing between publishes. Nobody answers 60 comments in one minute."""
+    import random
+    lo, hi = (float(x) for x in POST_JITTER_S.split("-"))
+    if hi > 0:
+        time.sleep(random.uniform(lo, hi))
 
 QUEUE_HEADER = """# Comment queue — review & approve
 
@@ -592,8 +602,12 @@ def collect():
             done.append(light_reply(c, s))
     for c in done:                                       # Triage: auto | review | ignore
         c["disposition"] = route(c)
-        if c["disposition"] == "auto" and _publish(c, s):
-            auto_sent += 1
+        if c["disposition"] == "auto":
+            if auto_sent:
+                _jitter()                                # drip: auto replies are spaced out too
+            if _publish(c, s):
+                auto_sent += 1
+                continue
         elif c["disposition"] == "auto":
             c["disposition"] = "review"                  # publish failed → human decides
     write_queue(done)
@@ -629,6 +643,10 @@ def post(dry: bool = False):
             continue
         if dry:
             print(f"WOULD reply [{platform}] to {cid}: {reply}"); posted += 1; continue
+        if posted >= POST_BATCH_MAX:
+            continue                                   # drip: rest stays ✅ for the next run
+        if posted:
+            _jitter()
         try:
             if platform.startswith("in"):
                 _post_api(f"{cid}/replies", message=reply)
@@ -644,7 +662,9 @@ def post(dry: bool = False):
     if not dry:
         _atomic_write(QUEUE, "\n".join(lines) + "\n")
         _save_state(s)
-    print(f"{posted} replies {'planned' if dry else 'published'}")
+    approved_left = sum(1 for ln in QUEUE.read_text().splitlines() if ln.startswith("| ✅ |"))
+    print(f"{posted} replies {'planned' if dry else 'published'}"
+          + (f" · {approved_left} approved rows left for the next drip run" if not dry and approved_left else ""))
 
 
 if __name__ == "__main__":

@@ -77,12 +77,28 @@ with tempfile.TemporaryDirectory() as td:
     cb.STATE.write_text(json.dumps({"seen": {}, "replied": {"id_prev": {"ts": "x", "reply": "r",
                                                                         "platform": "fa"}},
                                     "recent_replies": []}))
+    cb.POST_JITTER_S = "0-0"                           # no sleeping in tests
     cb.post(dry=False)
     check("only the ✅ row posts (exactly 1 call)", calls == ["id_go/replies"])
     check("queue stamped ✅📤", "| ✅📤 |" in cb.QUEUE.read_text().splitlines()[10])
     calls.clear()
     cb.post(dry=False)
     check("idempotent: second run posts nothing", calls == [])
+
+# ── drip: batch cap leaves the rest approved ────────────────────────────────────────────
+calls = []
+with tempfile.TemporaryDirectory() as td:
+    cb.QUEUE = Path(td) / "q.md"
+    cb.STATE = Path(td) / "state.json"
+    cb.STATE_DIR = Path(td)
+    cb.QUEUE.write_text(cb.QUEUE_HEADER + "".join(
+        f"| ✅ | d | in | u | c | praise | reply {i} | `id_{i}` |  |\n" for i in range(5)))
+    cb.STATE.write_text(json.dumps({"seen": {}, "replied": {}, "recent_replies": []}))
+    cb.POST_BATCH_MAX = 2
+    cb.post(dry=False)
+    check("drip cap: only 2 of 5 posted", len(calls) == 2)
+    check("drip: 3 rows stay approved", cb.QUEUE.read_text().count("| ✅ |") == 3)
+    cb.POST_BATCH_MAX = 6
 
 # ── pagination follows paging.next ───────────────────────────────────────────────────────
 pages = [{"data": [{"id": 1}, {"id": 2}], "paging": {"next": "http://x/page2"}},
