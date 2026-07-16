@@ -1,6 +1,6 @@
-# meta-comment-mcp
+# meta-youtube-comment-mcp
 
-![tests](https://github.com/benmfzen/meta-comment-mcp/actions/workflows/tests.yml/badge.svg)
+![tests](https://github.com/benmfzen/meta-youtube-comment-mcp/actions/workflows/tests.yml/badge.svg)
 
 **A production-oriented, human-supervised agent workflow: grounded comment automation for
 Instagram, Facebook & YouTube, as a CLI and a zero-dependency MCP server.**
