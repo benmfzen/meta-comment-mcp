@@ -2,3 +2,6 @@ comment_data/
 comment-queue.md
 __pycache__/
 .DS_Store
+
+# Local agent instructions — stays out of the public repo
+CLAUDE.md
